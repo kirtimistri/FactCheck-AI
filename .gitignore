@@ -1,0 +1,11 @@
+# Database
+*.db
+factchecker.db
+
+# Logs
+*.log
+logs/
+
+# Misc
+.DS_Store
+Thumbs.db

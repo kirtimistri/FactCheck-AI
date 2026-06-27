@@ -1,0 +1,23 @@
+<!-- test_stream.html -->
+<!DOCTYPE html>
+<html>
+<head>
+    <title>Fact Check Stream Test</title>
+</head>
+<body>
+    <div id="output"></div>
+    <script>
+        const eventSource = new EventSource('http://localhost:8001/api/v1/fact-check/verify-stream');
+        
+        eventSource.onmessage = function(event) {
+            const data = JSON.parse(event.data);
+            const output = document.getElementById('output');
+            output.innerHTML += `<p>${JSON.stringify(data)}</p>`;
+        };
+        
+        eventSource.onerror = function(error) {
+            console.error('EventSource failed:', error);
+        };
+    </script>
+</body>
+</html>

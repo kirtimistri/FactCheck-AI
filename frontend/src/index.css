@@ -1,0 +1,29 @@
+/* Add to your global CSS or tailwind.config.js */
+@layer components {
+  .badge-success {
+    @apply bg-green-100 text-green-800 border-green-300;
+  }
+  .badge-error {
+    @apply bg-red-100 text-red-800 border-red-300;
+  }
+  .badge-warning {
+    @apply bg-yellow-100 text-yellow-800 border-yellow-300;
+  }
+  .badge-neutral {
+    @apply bg-gray-100 text-gray-800 border-gray-300;
+  }
+}
+
+/* For dark mode support */
+.dark .badge-success {
+  @apply bg-green-900/30 text-green-300 border-green-700;
+}
+.dark .badge-error {
+  @apply bg-red-900/30 text-red-300 border-red-700;
+}
+.dark .badge-warning {
+  @apply bg-yellow-900/30 text-yellow-300 border-yellow-700;
+}
+.dark .badge-neutral {
+  @apply bg-gray-700 text-gray-300 border-gray-600;
+}
