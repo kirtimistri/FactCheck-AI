@@ -13,11 +13,7 @@ logger = logging.getLogger(__name__)
 
 def _build_database_url() -> str:
     """Build SQLite URL from env vars or use default."""
-    explicit_url = os.getenv("DATABASE_URL")
-    if explicit_url:
-        return explicit_url
-    
-    # Default to SQLite database in the root directory
+    # Force SQLite for now
     db_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), "factchecker.db")
     return f"sqlite:///{db_path}"
 

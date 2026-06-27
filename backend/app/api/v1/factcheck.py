@@ -13,7 +13,7 @@ from googlesearch import search
 import requests
 from urllib.parse import urlparse
 
-router = APIRouter(prefix="/api/v1/fact-check", tags=["fact-check"])
+router = APIRouter(tags=["fact-check"])
 
 # Models
 class FactCheckRequest(BaseModel):
@@ -289,7 +289,7 @@ class ReportGenerator:
         return round(avg_score, 2)
 
 # ============ MAIN ENDPOINT ============
-@router.post("/verify")
+@router.post("/")
 async def verify_url(request: FactCheckRequest):
     """Main fact-checking endpoint"""
     try:
@@ -329,25 +329,25 @@ async def verify_url(request: FactCheckRequest):
         raise HTTPException(status_code=500, detail=f"Fact-checking failed: {str(e)}")
 
 # ============ STREAMING ENDPOINT (Real-time) ============
-@router.post("/verify-stream")
+@router.post("/stream")
 async def verify_url_stream(request: FactCheckRequest):
     """Stream fact-checking progress in real-time"""
     async def generate_stream():
         try:
             # Yield initial status
-            yield f"data: {json.dumps({'status': 'started', 'message': 'Starting fact-check...'})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'started', 'message': 'Starting fact-check...', 'status': 'started'})}\n\n"
             await asyncio.sleep(0.1)
             
             # Step 1: Extract claims
-            yield f"data: {json.dumps({'status': 'extracting', 'message': 'Extracting claims from content...'})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracting', 'message': 'Extracting claims from content...', 'status': 'progressing'})}\n\n"
             extractor = ClaimExtractor()
             claims = await extractor.extract(str(request.url), request.max_claims)
             
             if not claims:
-                yield f"data: {json.dumps({'status': 'error', 'message': 'No claims found'})}\n\n"
+                yield f"data: {json.dumps({'type': 'error', 'message': 'No claims found'})}\n\n"
                 return
             
-            yield f"data: {json.dumps({'status': 'extracted', 'claims_found': len(claims)})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracted', 'message': f'Extracted {len(claims)} claims', 'status': 'progressing'})}\n\n"
             
             # Step 2: Process each claim
             retriever = SourceRetriever()
@@ -355,33 +355,39 @@ async def verify_url_stream(request: FactCheckRequest):
             results = []
             
             for i, claim in enumerate(claims):
-                progress = (i + 1) / len(claims)
+                progress = int((i + 1) / len(claims) * 100)
                 
                 yield f"data: {json.dumps({
-                    'status': 'searching',
+                    'type': 'progress',
+                    'step': 'searching',
                     'claim': claim.text,
-                    'progress': progress,
-                    'message': f'Searching sources for claim {i+1}/{len(claims)}...'
+                    'percentage': progress,
+                    'message': f'Searching sources for claim {i+1}/{len(claims)}...',
+                    'status': 'progressing'
                 })}\n\n"
                 
                 sources = await retriever.search(claim)
                 
                 yield f"data: {json.dumps({
-                    'status': 'analyzing',
+                    'type': 'progress',
+                    'step': 'analyzing',
                     'claim': claim.text,
                     'sources_found': len(sources),
-                    'progress': progress
+                    'percentage': progress,
+                    'status': 'progressing'
                 })}\n\n"
                 
                 result = await analyzer.analyze(claim, sources)
                 results.append(result)
                 
                 yield f"data: {json.dumps({
-                    'status': 'verified',
+                    'type': 'progress',
+                    'step': 'verified',
                     'claim': claim.text,
                     'verdict': result.verdict,
                     'confidence': result.confidence,
-                    'progress': progress
+                    'percentage': progress,
+                    'status': 'progressing'
                 })}\n\n"
             
             # Step 3: Generate report
@@ -389,13 +395,13 @@ async def verify_url_stream(request: FactCheckRequest):
             report = await reporter.generate(results)
             
             yield f"data: {json.dumps({
-                'status': 'complete',
-                'report': report,
+                'type': 'complete',
+                'result': report,
                 'message': 'Fact-checking complete!'
             })}\n\n"
             
         except Exception as e:
-            yield f"data: {json.dumps({'status': 'error', 'message': str(e)})}\n\n"
+            yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
     
     return StreamingResponse(
         generate_stream(),
