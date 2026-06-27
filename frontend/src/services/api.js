@@ -47,7 +47,8 @@ export const factCheckURLStream = (url, onProgress) => {
 
           for (const line of lines) {
             if (!line.trim()) continue;
-            const event = JSON.parse(line);
+            const dataStr = line.startsWith('data: ') ? line.slice(6) : line;
+            const event = JSON.parse(dataStr);
 
             if (event.type === 'progress') {
               onProgress({

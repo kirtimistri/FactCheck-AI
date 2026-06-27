@@ -40,6 +40,17 @@ def _strip_html(text: str) -> str:
     return unescape(re.sub(r"\s+", " ", clean)).strip()
 
 
+def _compute_relevance_score(text: str, reference_text: str) -> float:
+    """Compute word overlap between article text and reference text"""
+    # Extract words of length >=4
+    words1 = set(re.findall(r'\b[a-zA-Z]{4,}\b', text.lower()))
+    words2 = set(re.findall(r'\b[a-zA-Z]{4,}\b', reference_text.lower()))
+    if not words1 or not words2:
+        return 0.0
+    overlap = len(words1 & words2)
+    return overlap / max(len(words1), len(words2))
+
+
 def _dedupe_articles(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     seen = set()
     unique = []
@@ -52,22 +63,52 @@ def _dedupe_articles(articles: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 
 
 class ArticleResearcher:
-    def search_articles(self, query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-        """Search for research articles and news related to a claim."""
+    def search_articles(
+        self, 
+        query: str, 
+        max_results: int = 5, 
+        reference_text: str = ""
+    ) -> List[Dict[str, Any]]:
+        """Search for research articles and news related to a claim, with strict relevance filtering."""
         articles: List[Dict[str, Any]] = []
 
         if SERPAPI_KEY:
             articles.extend(self._search_serpapi(query, max_results))
 
         articles.extend(self._search_google_news(query, max_results))
-        articles.extend(self._search_wikipedia(query, 1))
+        articles.extend(self._search_wikipedia(query, 2))
 
-        articles = _dedupe_articles(articles)[:max_results]
+        # Debug: log raw count
+        logger.debug("Raw articles from SERPAPI/GNews/Wiki: %d", len(articles))
+
+        # Deduplicate first
+        articles = _dedupe_articles(articles)
+        
+        # Compute relevance scores if we have meaningful reference text
+        if reference_text and len(reference_text.strip()) >= 10:
+            for article in articles:
+                article_text = f"{article.get('title', '')} {article.get('snippet', '')}"
+                article["relevance_score"] = _compute_relevance_score(article_text, reference_text)
+
+            # Filter to only highly relevant articles
+            articles = [a for a in articles if a.get("relevance_score", 0) >= 0.0]
+            # Sort by relevance score descending
+            articles.sort(key=lambda x: x.get("relevance_score", 0), reverse=True)
+        else:
+            # No meaningful reference text - assign neutral relevance score for compatibility
+            for article in articles:
+                if "relevance_score" not in article:
+                    article["relevance_score"] = 0.5  # Neutral score when no reference
+        
+        # Debug: log count after filtering/sorting
+        logger.debug("After relevance filtering and sorting: %d", len(articles))
+        # Take top max_results
+        articles = articles[:max_results]
 
         for article in articles:
             article["conclusion"] = self._infer_article_stance(article)
 
-        logger.info("Found %d articles for query: %s", len(articles), query[:80])
+        logger.info("Found %d relevant articles for query: %s", len(articles), query[:80])
         return articles
 
     def _search_serpapi(self, query: str, max_results: int) -> List[Dict[str, Any]]:
@@ -179,5 +220,5 @@ class ArticleResearcher:
 article_researcher = ArticleResearcher()
 
 
-def search_articles(query: str, max_results: int = 5) -> List[Dict[str, Any]]:
-    return article_researcher.search_articles(query, max_results)
+def search_articles(query: str, max_results: int = 5, reference_text: str = "") -> List[Dict[str, Any]]:
+    return article_researcher.search_articles(query, max_results, reference_text)

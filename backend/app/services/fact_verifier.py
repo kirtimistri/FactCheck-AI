@@ -72,19 +72,21 @@ class FactVerifier:
                 0.35, [],
             )
 
-        support_score = 0
-        contradict_score = 0
+        support_score = 0.0
+        contradict_score = 0.0
 
         for article in articles:
+            # Weight evidence by relevance to source material
+            relevance = article.get("relevance_score", 0.5)  # Default to 0.5 if no relevance score
             combined = f"{article.get('title', '')} {article.get('snippet', '')} {article.get('conclusion', '')}".lower()
-            support_score += sum(1 for t in SUPPORTING_TERMS if t in combined)
-            contradict_score += sum(1 for t in CONTRADICTING_TERMS if t in combined)
+            support_score += sum(1 for t in SUPPORTING_TERMS if t in combined) * relevance
+            contradict_score += sum(1 for t in CONTRADICTING_TERMS if t in combined) * relevance
 
             stance = article.get("conclusion", "")
             if "false" in stance.lower() or "misleading" in stance.lower():
-                contradict_score += 2
+                contradict_score += 2 * relevance
             elif "support" in stance.lower():
-                support_score += 2
+                support_score += 2 * relevance
 
         total = support_score + contradict_score
         if total == 0:
@@ -176,24 +178,38 @@ class FactVerifier:
         confidence: float,
         articles: List[Dict[str, Any]],
     ) -> dict:
-        formatted_articles = [
-            {
+        formatted_articles = []
+        total_relevance = 0.0
+        count_with_relevance = 0
+
+        for a in articles:
+            formatted_articles.append({
                 "title": a.get("title", "Untitled"),
                 "url": a.get("url", ""),
                 "snippet": a.get("snippet", ""),
                 "source": a.get("source", "Web"),
                 "conclusion": a.get("conclusion", ""),
-            }
-            for a in articles
-        ]
+            })
 
-        return {
+            # Collect relevance data if available
+            if "relevance_score" in a:
+                total_relevance += a["relevance_score"]
+                count_with_relevance += 1
+
+        result = {
             "verdict": verdict,
             "explanation": explanation,
             "confidence": round(confidence, 2),
             "research_articles": formatted_articles,
             "sources_checked": formatted_articles,
         }
+
+        # Add average relevance if we have relevance data
+        if count_with_relevance > 0:
+            avg_relevance = total_relevance / count_with_relevance
+            result["source_relevance"] = round(avg_relevance, 2)
+
+        return result
 
     def verify_claims(self, claims: list, language: str = "en") -> list:
         results = []
@@ -242,6 +258,12 @@ class FactVerifier:
         total = len(verified_claims)
         avg_confidence = sum(c.get("confidence", 0.5) for c in verified_claims) / total
 
+        # Calculate average relevance score of research articles
+        avg_relevance = 0.0
+        if all_articles:
+            relevance_scores = [article.get("relevance_score", 0.0) for article in all_articles]
+            avg_relevance = sum(relevance_scores) / len(relevance_scores)
+
         overall_verdict = worst.get("verdict", "Unproven")
         if false_count > total / 2:
             overall_verdict = "False"
@@ -250,17 +272,22 @@ class FactVerifier:
         elif true_count > 0 and false_count > 0:
             overall_verdict = "Partially True"
 
+        confidence_pct = round(avg_confidence * 100)
+        relevance_pct = round(avg_relevance * 100)
+
         conclusion = (
             f"Analyzed {total} claim(s) from the video transcript and reviewed "
             f"{len(all_articles)} research article(s). "
             f"{true_count} claim(s) appear supported, {false_count} appear false or misleading. "
-            f"Overall verdict: {overall_verdict}."
+            f"Overall verdict: {overall_verdict}. "
+            f"Source relevance: {relevance_pct}%."
         )
 
         return {
             "verdict": overall_verdict,
             "explanation": worst.get("explanation", ""),
             "confidence": round(avg_confidence, 2),
+            "source_relevance": round(avg_relevance, 2),
             "conclusion": conclusion,
             "research_articles": all_articles,
         }

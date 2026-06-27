@@ -12,8 +12,9 @@ import spacy
 from googlesearch import search
 import requests
 from urllib.parse import urlparse
+from app.services import article_researcher, fact_verifier
 
-router = APIRouter(tags=["fact-check"])
+router = APIRouter()
 
 # Models
 class FactCheckRequest(BaseModel):
@@ -51,49 +52,96 @@ except:
     subprocess.run(["python", "-m", "spacy", "download", "en_core_web_sm"])
     nlp = spacy.load("en_core_web_sm")
 
+def get_youtube_video_id(url: str) -> Optional[str]:
+    parsed = urlparse(url)
+    if parsed.netloc in ["youtube.com", "www.youtube.com"]:
+        if "v=" in parsed.query:
+            return parsed.query.split("v=")[1].split("&")[0]
+        elif "/watch" in parsed.path:
+            return parsed.path.split("/")[-1]
+    elif parsed.netloc in ["youtu.be", "www.youtu.be"]:
+        return parsed.path.lstrip("/")
+    return None
+
+async def get_youtube_transcript(video_id: str) -> Optional[str]:
+    try:
+        async with aiohttp.ClientSession() as session:
+            transcript_url = f"https://www.youtube.com/api/timedtext?v={video_id}&lang=en&fmt=json3"
+            async with session.get(transcript_url, timeout=10) as response:
+                if response.status == 200:
+                    data = await response.json()
+                    if "events" in data:
+                        parts = []
+                        for event in data["events"]:
+                            if "segs" in event:
+                                for seg in event["segs"]:
+                                    if "utf8" in seg:
+                                        parts.append(seg["utf8"])
+                        return " ".join(parts)
+    except Exception as e:
+        print(f"YouTube transcript error: {e}")
+    return None
+
 # ============ AGENT 1: Claim Extractor ============
 class ClaimExtractor:
-    async def extract(self, url: str, max_claims: int = 10) -> List[Claim]:
-        """Extract factual claims from URL content"""
-        try:
-            # Fetch content
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=10) as response:
-                    html = await response.text()
-            
-            # Parse HTML
-            soup = BeautifulSoup(html, 'html.parser')
-            
-            # Remove script and style elements
-            for script in soup(["script", "style"]):
-                script.decompose()
-            
-            # Get text
-            text = soup.get_text()
-            lines = [line.strip() for line in text.splitlines() if line.strip()]
-            text = ' '.join(lines)
+    async def extract(self, url: str, max_claims: int = 10) -> tuple[List[Claim], Optional[str], str]:
+        """Extract factual claims from URL content (supports YouTube transcripts)"""
+        video_title = "Content"
+        transcript = None
+        
+        video_id = get_youtube_video_id(url)
+        
+        if video_id:
+            transcript = await get_youtube_transcript(video_id)
+        
+        # Try to get text
+        text = ""
+        if transcript:
+            text = transcript
+            video_title = f"YouTube Video: {video_id}"
+        else:
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(url, timeout=10) as response:
+                        html = await response.text()
+                soup = BeautifulSoup(html, 'html.parser')
+
+                # Try to get page title
+                title_tag = soup.find("title")
+                if title_tag:
+                    video_title = title_tag.text.strip()
+
+                for script in soup(["script", "style", "nav", "footer"]):
+                    script.decompose()
+
+                text = soup.get_text()
+                lines = [line.strip() for line in text.splitlines() if line.strip()]
+                text = ' '.join(lines)
+                # For non-video, we set the transcript to the cleaned text
+                transcript = text
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Failed to get content: {str(e)}")
             
             # Extract claims using NLP
-            doc = nlp(text[:10000])  # Limit length
-            
-            claims = []
-            for sent in doc.sents:
-                # Look for factual statements (heuristics)
-                if self._is_factual_claim(sent):
-                    claims.append(Claim(
-                        text=sent.text,
-                        context=text[max(0, sent.start-100):min(len(text), sent.end+100)],
-                        confidence=self._calculate_confidence(sent),
-                        source=url
-                    ))
-                    
-                    if len(claims) >= max_claims:
-                        break
-            
-            return claims
-            
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Failed to extract claims: {str(e)}")
+            try:
+                doc = nlp(text[:10000])  # Limit length
+
+                claims = []
+                for sent in doc.sents:
+                    if self._is_factual_claim(sent):
+                        claims.append(Claim(
+                            text=sent.text,
+                            context=text[max(0, sent.start_char-100):min(len(text), sent.end_char+100)],
+                            confidence=self._calculate_confidence(sent),
+                            source=url
+                        ))
+
+                        if len(claims) >= max_claims:
+                            break
+
+                return claims, transcript, video_title
+            except Exception as e:
+                raise HTTPException(status_code=400, detail=f"Failed to extract claims: {str(e)}")
     
     def _is_factual_claim(self, sent) -> bool:
         """Heuristic to detect factual claims"""
@@ -293,35 +341,51 @@ class ReportGenerator:
 async def verify_url(request: FactCheckRequest):
     """Main fact-checking endpoint"""
     try:
-        # Initialize agents
-        extractor = ClaimExtractor()
-        retriever = SourceRetriever()
-        analyzer = ClaimAnalyzer()
-        reporter = ReportGenerator()
+        url_str = str(request.url)
         
-        # Step 1: Extract claims
-        claims = await extractor.extract(str(request.url), request.max_claims)
+        # Step 1: Extract claims, transcript, and title
+        extractor = ClaimExtractor()
+        claims, transcript, video_title = await extractor.extract(url_str, request.max_claims)
+        
         if not claims:
             raise HTTPException(status_code=404, detail="No claims found in the content")
         
-        # Step 2: Verify each claim
-        results = []
+        # Step 2: Verify each claim with real news articles
+        verified_claims = []
+        all_articles = []
+        
         for claim in claims:
-            # Find sources
-            sources = await retriever.search(claim)
+            # Search for articles specifically for this claim
+            articles = article_researcher.search_articles(
+                claim.text, 
+                max_results=5, 
+                reference_text=transcript or ""
+            )
             
-            # Analyze
-            result = await analyzer.analyze(claim, sources)
-            results.append(result)
+            all_articles.extend(articles)
+            
+            # Verify using fact_verifier
+            verified_claim = fact_verifier.verify_claim(
+                claim.text, 
+                request.language, 
+                articles
+            )
+            
+            verified_claim['confidence'] = claim.confidence
+            verified_claims.append(verified_claim)
         
-        # Step 3: Generate report
-        report = await reporter.generate(results)
+        # Step 3: Get overall verdict
+        overall_result = fact_verifier.aggregate_verdict(verified_claims)
         
-        return {
-            "status": "success",
-            "url": str(request.url),
-            "report": report
-        }
+        # Step 4: Format to match what frontend expects!
+        overall_result['video_title'] = video_title
+        overall_result['has_transcript'] = transcript is not None
+        overall_result['transcript'] = transcript[:5000] if transcript else None
+        overall_result['claims'] = verified_claims
+        overall_result['research_articles'] = all_articles[:15]
+        overall_result['sources'] = all_articles[:15]
+        
+        return overall_result
         
     except HTTPException:
         raise
@@ -332,73 +396,73 @@ async def verify_url(request: FactCheckRequest):
 @router.post("/stream")
 async def verify_url_stream(request: FactCheckRequest):
     """Stream fact-checking progress in real-time"""
+    url_str = str(request.url)
     async def generate_stream():
         try:
             # Yield initial status
-            yield f"data: {json.dumps({'type': 'progress', 'step': 'started', 'message': 'Starting fact-check...', 'status': 'started'})}\n\n"
-            await asyncio.sleep(0.1)
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'starting', 'message': 'Starting fact check...', 'percentage': 10, 'status': 'in_progress'})}\n\n"
+            await asyncio.sleep(0.3)
             
             # Step 1: Extract claims
-            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracting', 'message': 'Extracting claims from content...', 'status': 'progressing'})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracting', 'message': 'Extracting content from URL...', 'percentage': 25, 'status': 'in_progress'})}\n\n"
             extractor = ClaimExtractor()
-            claims = await extractor.extract(str(request.url), request.max_claims)
+            claims, transcript, video_title = await extractor.extract(url_str, request.max_claims)
             
             if not claims:
                 yield f"data: {json.dumps({'type': 'error', 'message': 'No claims found'})}\n\n"
                 return
             
-            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracted', 'message': f'Extracted {len(claims)} claims', 'status': 'progressing'})}\n\n"
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'extracting', 'message': f'Found {len(claims)} claims to verify!', 'percentage': 35, 'status': 'in_progress'})}\n\n"
+            await asyncio.sleep(0.2)
             
-            # Step 2: Process each claim
-            retriever = SourceRetriever()
-            analyzer = ClaimAnalyzer()
-            results = []
+            # Step 2: Extract claims
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'claims', 'message': 'Analyzing content...', 'percentage': 45, 'status': 'in_progress'})}\n\n"
+            await asyncio.sleep(0.3)
+            
+            # Step 3: Process each claim
+            verified_claims = []
+            all_articles = []
             
             for i, claim in enumerate(claims):
-                progress = int((i + 1) / len(claims) * 100)
+                progress = int(45 + ((i + 0.5) / len(claims)) * 45)
                 
-                yield f"data: {json.dumps({
-                    'type': 'progress',
-                    'step': 'searching',
-                    'claim': claim.text,
-                    'percentage': progress,
-                    'message': f'Searching sources for claim {i+1}/{len(claims)}...',
-                    'status': 'progressing'
-                })}\n\n"
+                yield f"data: {json.dumps({'type': 'progress', 'step': 'researching', 'message': f'Researching claim {i+1}/{len(claims)}...', 'percentage': progress, 'status': 'in_progress'})}\n\n"
                 
-                sources = await retriever.search(claim)
+                articles = article_researcher.search_articles(
+                    claim.text, 
+                    max_results=5, 
+                    reference_text=transcript or ""
+                )
+                all_articles.extend(articles)
                 
-                yield f"data: {json.dumps({
-                    'type': 'progress',
-                    'step': 'analyzing',
-                    'claim': claim.text,
-                    'sources_found': len(sources),
-                    'percentage': progress,
-                    'status': 'progressing'
-                })}\n\n"
+                yield f"data: {json.dumps({'type': 'progress', 'step': 'verifying', 'message': f'Verifying claim {i+1}/{len(claims)}...', 'percentage': progress + 3, 'status': 'in_progress'})}\n\n"
                 
-                result = await analyzer.analyze(claim, sources)
-                results.append(result)
-                
-                yield f"data: {json.dumps({
-                    'type': 'progress',
-                    'step': 'verified',
-                    'claim': claim.text,
-                    'verdict': result.verdict,
-                    'confidence': result.confidence,
-                    'percentage': progress,
-                    'status': 'progressing'
-                })}\n\n"
+                verified_claim = fact_verifier.verify_claim(
+                    claim.text, 
+                    request.language, 
+                    articles
+                )
+                verified_claim['confidence'] = claim.confidence
+                verified_claims.append(verified_claim)
             
-            # Step 3: Generate report
-            reporter = ReportGenerator()
-            report = await reporter.generate(results)
+            # Step 4: Generate final verdict
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'synthesizing', 'message': 'Generating final report...', 'percentage': 95, 'status': 'in_progress'})}\n\n"
+            await asyncio.sleep(0.5)
             
-            yield f"data: {json.dumps({
-                'type': 'complete',
-                'result': report,
-                'message': 'Fact-checking complete!'
-            })}\n\n"
+            overall_result = fact_verifier.aggregate_verdict(verified_claims)
+            
+            # Format to what frontend expects!
+            overall_result['video_title'] = video_title
+            overall_result['has_transcript'] = transcript is not None
+            overall_result['transcript'] = transcript[:5000] if transcript else None
+            overall_result['claims'] = verified_claims
+            overall_result['research_articles'] = all_articles[:15]
+            overall_result['sources'] = all_articles[:15]
+            
+            yield f"data: {json.dumps({'type': 'progress', 'step': 'complete', 'message': 'Fact check complete!', 'percentage': 100, 'status': 'completed'})}\n\n"
+            await asyncio.sleep(0.1)
+            
+            yield f"data: {json.dumps({'type': 'complete', 'result': overall_result})}\n\n"
             
         except Exception as e:
             yield f"data: {json.dumps({'type': 'error', 'message': str(e)})}\n\n"
