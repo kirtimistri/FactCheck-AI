@@ -214,7 +214,7 @@ const ResultDisplay = ({ result, onReset }) => {
         <div className="verdict-hero-icon">
           {getVerdictStyle(verdict) === 'success'
             ? '✓'
-            : getVerdictStyle(verdt) === 'error'
+            : getVerdictStyle(verdict) === 'error'
             ? '✗'
             : '?'}
         </div>
@@ -371,7 +371,7 @@ const ResultDisplay = ({ result, onReset }) => {
                   <ResearchCard key={`neu-${i}`} article={article} sentiment="neutral" />
                 ))}
               </div>
-            )
+            </div>
           )}
         </section>
       )}

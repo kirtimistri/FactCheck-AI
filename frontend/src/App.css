@@ -38,6 +38,9 @@
 /* ═══ HEADER ═══ */
 .app-header {
   padding: 3rem 1rem 2.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
   text-align: center;
   border-bottom: 1px solid rgba(0, 240, 255, 0.2);
   background: linear-gradient(180deg, rgba(0, 240, 255, 0.06) 0%, transparent 100%);
